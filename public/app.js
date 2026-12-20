@@ -73,7 +73,7 @@
       <div class="nav-inner">
         <a class="brand" href="#/"><span class="logo" aria-hidden="true">🎅</span><span>Secret Santa</span></a>
         ${S.user ? `<div class="nav-right">
-            ${S.user.is_admin ? `<a class="nav-link" href="#/admin">Admin panel</a>` : ""}
+            ${S.user.is_admin ? `<a class="nav-link" href="#/">My groups</a><a class="nav-link" href="#/admin">Admin panel</a>` : ""}
             <span class="nav-user">${esc(S.user.name)}</span>
             <button class="btn btn-ghost btn-sm" data-act="logout">Log out</button>
           </div>` : ""}
@@ -242,7 +242,8 @@
         <td>${u.logins}</td><td class="nowrap">${esc(u.last_login || "—")}</td><td class="nowrap">${esc(u.joined)}</td><td>${u.groups}</td>
         <td class="right">${u.is_admin ? '<span class="muted small">Admin</span>' : `<button class="btn btn-ghost btn-sm" data-act="aRemove" data-uid="${u.id}" data-name="${esc(u.name)}">Remove</button>`}</td></tr>`).join("");
     return `
-    <div class="page-head"><div><h1>Admin control center</h1><p class="muted">Everything across all groups: pairings, members and login activity.</p></div>
+    <div class="page-head"><div><h1>Admin control center</h1><p class="muted">Everything across all groups: pairings, members and login activity.</p>
+      <p><a class="btn btn-secondary btn-sm" href="#/">Create or join a group</a></p></div>
       <div class="stats">${stat(st.users, "Total joined")}${stat(st.logged_in, "Logged in")}${stat(st.groups, "Groups")}${stat(st.drawn, "Groups drawn")}</div></div>
     <div class="page-head tight"><h2 class="section-title">Who got whose name</h2>
       <button class="btn btn-secondary btn-sm" data-act="togglePairs">${S.hidePairs ? "Show names" : "Hide names"}</button></div>

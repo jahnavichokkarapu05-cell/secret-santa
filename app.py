@@ -9,21 +9,29 @@ import random
 import re
 import secrets
 import sqlite3
+import tempfile
 from datetime import datetime
 from functools import wraps
 
-from flask import Flask, g, jsonify, render_template, request, send_from_directory, session
+from flask import Flask, g, jsonify, redirect, render_template, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE, "secretsanta.db")
+# Where the SQLite file lives. Set DATABASE_PATH to point at a persistent disk/volume.
+# If the app folder is read-only (e.g. serverless hosts), fall back to a temp folder.
+DB_PATH = os.environ.get("DATABASE_PATH") or os.path.join(
+    BASE if os.access(BASE, os.W_OK) else tempfile.gettempdir(), "secretsanta.db"
+)
+# Hosted Postgres (e.g. Neon on Vercel). When unset the app uses the local SQLite file above.
+DATABASE_URL = (os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL") or "").strip()
+DATABASE_URL = re.sub(r"([?&])supa=[^&]*&?", r"\1", DATABASE_URL).rstrip("?&")  # libpq rejects this extra param
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 MIN_MEMBERS = 3
 # The site admin (same account as the original app). Override with environment variables.
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "jahnavi").strip().lower()
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "jahnavi789@")
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder="public", static_url_path="")
 
 
 def _secret_key():
@@ -31,15 +39,24 @@ def _secret_key():
     if key:
         return key
     path = os.path.join(BASE, ".secret_key")
-    if not os.path.exists(path):
-        with open(path, "w") as fh:
-            fh.write(secrets.token_hex(32))
-    with open(path) as fh:
-        return fh.read().strip()
+    try:
+        if not os.path.exists(path):
+            with open(path, "w") as fh:
+                fh.write(secrets.token_hex(32))
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        print("WARNING: set the SECRET_KEY environment variable; using a temporary key "
+              "(everyone will be logged out whenever the server restarts).")
+        return secrets.token_hex(32)
 
 
 app.secret_key = _secret_key()
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=bool(os.environ.get("VERCEL")),  # HTTPS only when deployed on Vercel
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -80,11 +97,45 @@ def now():
     return datetime.now().strftime("%d %b %Y, %I:%M %p")
 
 
+class DB:
+    """Thin wrapper so the same SQL runs on SQLite (local) and Postgres (hosted)."""
+
+    def __init__(self):
+        self.pg = bool(DATABASE_URL)
+        if self.pg:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            # prepare_threshold=None keeps it compatible with pooled (pgbouncer) connections
+            self.conn = psycopg.connect(
+                DATABASE_URL, row_factory=dict_row, prepare_threshold=None, connect_timeout=10
+            )
+        else:
+            self.conn = sqlite3.connect(DB_PATH)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA foreign_keys = ON")
+
+    def execute(self, sql, params=()):
+        if self.pg:
+            sql = sql.replace("?", "%s")
+        return self.conn.execute(sql, params)
+
+    def insert(self, sql, params=()):
+        """Run an INSERT and return the new row's id."""
+        if self.pg:
+            return self.execute(sql + " RETURNING id", params).fetchone()["id"]
+        return self.execute(sql, params).lastrowid
+
+    def commit(self):
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        g.db = DB()
     return g.db
 
 
@@ -95,37 +146,46 @@ def close_db(_exc):
         db.close()
 
 
-def _add_column(con, table, column, ddl):
-    cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})")]
-    if column not in cols:
-        con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
-
-
 def init_db():
-    con = sqlite3.connect(DB_PATH)
-    con.executescript(SCHEMA)
-    # upgrade databases made by an earlier version
-    _add_column(con, "users", "login_count", "INTEGER NOT NULL DEFAULT 0")
-    _add_column(con, "users", "last_login_at", "TEXT")
-    _add_column(con, "users", "is_admin", "INTEGER NOT NULL DEFAULT 0")
-    _add_column(con, "users", "phone", "TEXT")
-    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone) WHERE phone IS NOT NULL")
-    _add_column(con, "gift_groups", "include_owner", "INTEGER NOT NULL DEFAULT 1")
-    con.execute("UPDATE users SET login_count = 1 WHERE login_count = 0")
-    row = con.execute("SELECT id, is_admin FROM users WHERE username = ?", (ADMIN_USERNAME,)).fetchone()
-    if row is None:
-        con.execute(
-            "INSERT INTO users (username, display_name, password_hash, login_count, is_admin, created_at) VALUES (?,?,?,?,1,?)",
-            (ADMIN_USERNAME, ADMIN_USERNAME.capitalize(), generate_password_hash(ADMIN_PASSWORD), 0, now()),
-        )
-    elif not row[1] or os.environ.get("ADMIN_PASSWORD"):
-        # first time this account becomes admin (or a new password was supplied)
-        con.execute(
-            "UPDATE users SET is_admin = 1, password_hash = ? WHERE id = ?",
-            (generate_password_hash(ADMIN_PASSWORD), row[0]),
-        )
-    con.commit()
-    con.close()
+    db = DB()
+    try:
+        if db.pg:
+            db.execute("SELECT pg_advisory_xact_lock(727274)")  # serialise simultaneous cold starts
+        schema = SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY") if db.pg else SCHEMA
+        for statement in schema.split(";"):
+            if statement.strip():
+                db.execute(statement)
+        if not db.pg:  # upgrade SQLite files made by earlier versions
+            for table, column, ddl in (
+                ("users", "login_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("users", "last_login_at", "TEXT"),
+                ("users", "is_admin", "INTEGER NOT NULL DEFAULT 0"),
+                ("users", "phone", "TEXT"),
+                ("gift_groups", "include_owner", "INTEGER NOT NULL DEFAULT 1"),
+            ):
+                if column not in [r[1] for r in db.execute(f"PRAGMA table_info({table})")]:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone) WHERE phone IS NOT NULL")
+        db.execute("UPDATE users SET login_count = 1 WHERE login_count = 0 AND is_admin = 0")
+        row = db.execute(
+            "SELECT id, is_admin, password_hash FROM users WHERE username = ?", (ADMIN_USERNAME,)
+        ).fetchone()
+        if row is None:
+            db.execute(
+                "INSERT INTO users (username, display_name, password_hash, login_count, is_admin, created_at) VALUES (?,?,?,?,1,?)",
+                (ADMIN_USERNAME, ADMIN_USERNAME.capitalize(), generate_password_hash(ADMIN_PASSWORD), 0, now()),
+            )
+        elif not row["is_admin"] or (
+            os.environ.get("ADMIN_PASSWORD") and not check_password_hash(row["password_hash"], ADMIN_PASSWORD)
+        ):
+            # first time this account becomes admin, or a new admin password was supplied
+            db.execute(
+                "UPDATE users SET is_admin = 1, password_hash = ? WHERE id = ?",
+                (generate_password_hash(ADMIN_PASSWORD), row["id"]),
+            )
+        db.commit()
+    finally:
+        db.close()
 
 
 def normalize_phone(raw):
@@ -251,8 +311,11 @@ def group_detail(group):
 
 # ---------------------------------------------------------------- pages / auth
 def _asset_version():
-    """Changes whenever a static file changes, so browsers never reuse stale CSS/JS."""
-    folder = os.path.join(BASE, "static")
+    """Changes whenever the CSS/JS change, so browsers never reuse stale files."""
+    ident = os.environ.get("VERCEL_DEPLOYMENT_ID") or os.environ.get("VERCEL_GIT_COMMIT_SHA")
+    if ident:
+        return re.sub(r"[^A-Za-z0-9]", "", ident)[:16]
+    folder = os.path.join(BASE, "public")
     try:
         return str(int(max(os.path.getmtime(os.path.join(folder, f)) for f in os.listdir(folder))))
     except (OSError, ValueError):
@@ -261,7 +324,7 @@ def _asset_version():
 
 @app.get("/favicon.ico")
 def favicon():
-    return send_from_directory(os.path.join(BASE, "static"), "favicon.svg", mimetype="image/svg+xml")
+    return redirect("/favicon.svg", code=307)
 
 
 @app.get("/")
@@ -329,13 +392,13 @@ def register():
         return err("That username is taken.", 409)
     if phone and db.execute("SELECT 1 FROM users WHERE phone = ?", (phone,)).fetchone():
         return err("That phone number is already registered.", 409)
-    cur = db.execute(
+    uid = db.insert(
         "INSERT INTO users (username, display_name, password_hash, phone, login_count, last_login_at, created_at) VALUES (?,?,?,?,?,?,?)",
         (username, name, generate_password_hash(password), phone, 1, now(), now()),
     )
     db.commit()
     session.clear()
-    session["uid"] = cur.lastrowid
+    session["uid"] = uid
     return jsonify({"ok": True})
 
 
@@ -398,16 +461,16 @@ def create_group():
     if not name:
         return err("Please give your group a name.")
     db = get_db()
-    cur = db.execute(
+    gid = db.insert(
         "INSERT INTO gift_groups (name, code, owner_id, budget, note, created_at) VALUES (?,?,?,?,?,?)",
         (name, new_code(db), g.user["id"], text(data, "budget", 40), "", now()),
     )
     db.execute(
         "INSERT INTO memberships (group_id, user_id, joined_at) VALUES (?,?,?)",
-        (cur.lastrowid, g.user["id"], now()),
+        (gid, g.user["id"], now()),
     )
     db.commit()
-    return jsonify({"id": cur.lastrowid})
+    return jsonify({"id": gid})
 
 
 @app.post("/api/groups/join")
